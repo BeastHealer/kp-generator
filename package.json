@@ -1,0 +1,8 @@
+{
+  "name": "kp-generator",
+  "private": true,
+  "description": "Генерация коммерческих предложений в Google Таблицах через Apps Script и OpenAI",
+  "scripts": {
+    "test": "node test/kpCore.test.js"
+  }
+}

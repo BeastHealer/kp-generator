@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <base target="_top">
+    <style>
+      body { font-family: Arial, sans-serif; margin: 0; padding: 16px; color: #1a1a1a; }
+      p { font-size: 13px; line-height: 1.45; margin: 0 0 12px; }
+      button { width: 100%; margin: 0 0 8px; padding: 12px 10px; font-size: 14px; cursor: pointer; background: #1f4e79; color: #fff; border: 0; border-radius: 6px; }
+      button.secondary { background: #fff; color: #1f4e79; border: 1px solid #1f4e79; }
+      button:disabled { opacity: 0.55; cursor: default; }
+      #log { white-space: pre-wrap; font-size: 13px; line-height: 1.45; margin-top: 8px; }
+    </style>
+  </head>
+  <body>
+    <p>Выделите строку на листе «Запросы» или отметьте столбец «К генерации». Готовый текст можно сразу править в ячейке или в документе.</p>
+    <button onclick="run('generateActiveRow')">Сгенерировать для выделенной строки</button>
+    <button class="secondary" onclick="run('generateCheckedRows')">Сгенерировать отмеченные</button>
+    <button class="secondary" onclick="run('generateEmptyRows')">Сгенерировать все пустые</button>
+    <div id="log"></div>
+    <script>
+      function setBusy(busy) {
+        var buttons = document.getElementsByTagName('button');
+        for (var i = 0; i < buttons.length; i++) buttons[i].disabled = busy;
+      }
+
+      function run(name) {
+        setBusy(true);
+        document.getElementById('log').textContent = 'Генерируем… Обычно это занимает до минуты.';
+        google.script.run
+          .withSuccessHandler(function (message) {
+            document.getElementById('log').textContent = message || 'Готово.';
+            setBusy(false);
+          })
+          .withFailureHandler(function (error) {
+            document.getElementById('log').textContent = error && error.message ? error.message : String(error);
+            setBusy(false);
+          })[name]();
+      }
+    </script>
+  </body>
+</html>
