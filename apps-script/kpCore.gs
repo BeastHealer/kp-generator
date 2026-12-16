@@ -54,7 +54,7 @@ var KpCore = (function () {
     return [
       { key: SETTING_KEYS.model, value: 'gpt-4o-mini', hint: 'Имя модели OpenAI. Если сервис пишет, что модель не найдена, укажите gpt-4o-mini или gpt-4.1-mini.' },
       { key: SETTING_KEYS.output, value: 'ячейка и документ', hint: 'Одно из значений: ячейка, документ, ячейка и документ.' },
-      { key: SETTING_KEYS.template, value: '', hint: 'Необязательно. Ссылка на Google Документ-бланк или его ID. Метки вроде {{СУТЬ}} ставьте отдельным абзацем, без оформления внутри метки.' },
+      { key: SETTING_KEYS.template, value: '', hint: 'Общий бланк Google Docs, если у выбранного шаблона на листе «Шаблоны» нет своего ID. Метки вроде {{СУТЬ}} ставьте отдельным абзацем.' },
       { key: SETTING_KEYS.folder, value: '', hint: 'Необязательно. Ссылка на папку Drive или её ID. Папка должна быть доступна тому, кто нажимает генерацию.' },
       { key: SETTING_KEYS.company, value: '', hint: 'Как представляется ваша компания в подписи и в тексте.' },
       { key: SETTING_KEYS.manager, value: '', hint: 'Имя менеджера для подписи и призыва к действию.' },
@@ -116,14 +116,128 @@ var KpCore = (function () {
     ].join('\n');
   }
 
-  function buildUserPrompt(data, blocks, our) {
-    var sender = our || {};
+  function normalizeMatch(value) {
+    return String(value || '').trim().toLowerCase().replace(/ё/g, 'е').replace(/\s+/g, ' ');
+  }
+
+  function normalizeTemplateWhen(value) {
+    var text = normalizeMatch(value);
+    if (!text || text === 'по умолчанию' || text === 'умолчанию' || text === 'default') return 'default';
+    if (text === 'категория клиента' || text === 'категория' || text === 'клиент' || text === 'category') return 'category';
+    if (text === 'вид продукции' || text === 'продукция' || text === 'продукт' || text === 'product') return 'product';
+    return '';
+  }
+
+  function termMatchesField(field, ruleValue) {
+    var hay = normalizeMatch(field);
+    var terms = String(ruleValue || '').split(/[,;|/]/);
+    if (!hay) return false;
+    for (var i = 0; i < terms.length; i++) {
+      var term = normalizeMatch(terms[i]);
+      if (!term) continue;
+      if (hay === term || (term.length >= 4 && hay.indexOf(term) !== -1)) return true;
+      var words = term.split(' ').filter(function (word) { return word.length >= 4; });
+      if (words.length < 2) continue;
+      var allWords = true;
+      for (var w = 0; w < words.length; w++) {
+        if (hay.indexOf(words[w]) === -1) allWords = false;
+      }
+      if (allWords) return true;
+    }
+    return false;
+  }
+
+  function getDefaultTemplates() {
     return [
+      {
+        name: 'Базовый',
+        when: 'по умолчанию',
+        value: '',
+        docId: '',
+        prompt: 'Универсальное коммерческое предложение. Тон деловой и конкретный, без отраслевого жаргона, которого нет в запросе.',
+        enabled: true
+      },
+      {
+        name: 'Для дистрибьютора',
+        when: 'категория клиента',
+        value: 'дистрибьютор, оптовик',
+        docId: '',
+        prompt: 'Пиши для оптового покупателя: регулярные поставки, понятный повторный заказ и логистика. Не называй розничные цены, скидки и отсрочку, если их нет во вводных.',
+        enabled: true
+      },
+      {
+        name: 'Для розницы',
+        when: 'категория клиента',
+        value: 'розница, магазин, сеть',
+        docId: '',
+        prompt: 'Пиши для розничной точки или сети: полка, оборачиваемость и простота заказа. Не обещай маркетинговую поддержку и выкладку, если их нет во вводных.',
+        enabled: true
+      },
+      {
+        name: 'Пищевая упаковка',
+        when: 'вид продукции',
+        value: 'пищевая упаковка',
+        docId: '',
+        prompt: 'Это предложение про упаковку для пищевой продукции. Держись вида продукции из запроса. Пищевой допуск, тираж и срок упоминай только если они есть во вводных.',
+        enabled: true
+      }
+    ];
+  }
+
+  function selectTemplate(templates, request) {
+    var list = templates || [];
+    var asked = normalizeMatch(request && request.templateName);
+    if (asked) {
+      var found = null;
+      for (var i = 0; i < list.length; i++) {
+        if (normalizeMatch(list[i] && list[i].name) === asked) {
+          found = list[i];
+          break;
+        }
+      }
+      if (!found) {
+        return { ok: false, message: 'Шаблон «' + String(request.templateName).trim() + '» не найден на листе «Шаблоны».' };
+      }
+      if (!found.enabled) {
+        return { ok: false, message: 'Шаблон «' + found.name + '» выключен на листе «Шаблоны». Включите его или очистите столбец «Шаблон».' };
+      }
+      return { ok: true, template: found, reason: 'explicit' };
+    }
+
+    var categoryHit = null;
+    var productHit = null;
+    var defaultHit = null;
+    for (var n = 0; n < list.length; n++) {
+      var item = list[n];
+      if (!item || !item.enabled || !String(item.name || '').trim()) continue;
+      var when = normalizeTemplateWhen(item.when);
+      if (!categoryHit && when === 'category' && termMatchesField(request && request.category, item.value)) categoryHit = item;
+      if (!productHit && when === 'product' && termMatchesField(request && request.product, item.value)) productHit = item;
+      if (!defaultHit && when === 'default') defaultHit = item;
+    }
+    if (categoryHit) return { ok: true, template: categoryHit, reason: 'category' };
+    if (productHit) return { ok: true, template: productHit, reason: 'product' };
+    if (defaultHit) return { ok: true, template: defaultHit, reason: 'default' };
+    return { ok: true, template: null, reason: 'none' };
+  }
+
+  function selectionReasonLabel(reason) {
+    if (reason === 'explicit') return 'выбран в строке';
+    if (reason === 'category') return 'по категории клиента';
+    if (reason === 'product') return 'по виду продукции';
+    if (reason === 'default') return 'по умолчанию';
+    return 'общий бланк из настроек';
+  }
+
+  function buildUserPrompt(data, blocks, our, template) {
+    var sender = our || {};
+    var lines = [
       'Составь коммерческое предложение по входным данным.',
       '',
       'Входные данные:',
       'Компания клиента: ' + data.company,
       'Дата: ' + data.dateText,
+      'Категория клиента: ' + (data.category || 'не указана'),
       'Потребности клиента: ' + data.needs,
       'Вид продукции: ' + data.product,
       '',
@@ -148,12 +262,18 @@ var KpCore = (function () {
       blocks.cta,
       '',
       'Дополнительные требования:',
-      blocks.extra,
-      '',
-      'Верни только JSON-объект без пояснений и без markdown. Ключи строго такие:',
-      '{"greeting":"...","essence":"...","benefits":"...","cta":"..."}',
-      'Переносы строк внутри значения кодируй как \\n в JSON. Не используй символы markdown ** и #.'
-    ].join('\n');
+      blocks.extra
+    ];
+    if (template && String(template.prompt || '').trim()) {
+      lines.push('');
+      lines.push('Требования шаблона «' + template.name + '»:');
+      lines.push(String(template.prompt).trim());
+    }
+    lines.push('');
+    lines.push('Верни только JSON-объект без пояснений и без markdown. Ключи строго такие:');
+    lines.push('{"greeting":"...","essence":"...","benefits":"...","cta":"..."}');
+    lines.push('Переносы строк внутри значения кодируй как \\n в JSON. Не используй символы markdown ** и #.');
+    return lines.join('\n');
   }
 
   function buildChatPayload(model, temperature, maxTokens, system, user) {
@@ -319,7 +439,9 @@ var KpCore = (function () {
       '{{ДОЛЖНОСТЬ}}': sender.role || '',
       '{{ТЕЛЕФОН}}': sender.phone || '',
       '{{EMAIL}}': sender.email || '',
-      '{{САЙТ}}': sender.website || ''
+      '{{САЙТ}}': sender.website || '',
+      '{{КАТЕГОРИЯ}}': data.category || '',
+      '{{ШАБЛОН}}': data.appliedTemplate || ''
     };
   }
 
@@ -360,6 +482,10 @@ var KpCore = (function () {
     SETTING_KEYS: SETTING_KEYS,
     getDefaultPromptRows: getDefaultPromptRows,
     getDefaultSettings: getDefaultSettings,
+    getDefaultTemplates: getDefaultTemplates,
+    selectTemplate: selectTemplate,
+    selectionReasonLabel: selectionReasonLabel,
+    normalizeTemplateWhen: normalizeTemplateWhen,
     normalizeOutputMode: normalizeOutputMode,
     parseNumber: parseNumber,
     validateRow: validateRow,

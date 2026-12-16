@@ -153,6 +153,70 @@ test('запрос к модели просит JSON и четыре ключа'
   assert.strictEqual(KpCore.escapeRegExp('{{КП}}'), '\\{\\{КП\\}\\}');
 });
 
+test('шаблон выбирается по строке, категории, продукции и умолчанию', function () {
+  var templates = KpCore.getDefaultTemplates();
+  var byName = KpCore.selectTemplate(templates, {
+    templateName: 'для розницы',
+    category: 'дистрибьютор',
+    product: 'Пищевая гибкая упаковка'
+  });
+  assert.strictEqual(byName.reason, 'explicit');
+  assert.strictEqual(byName.template.name, 'Для розницы');
+
+  var byCategory = KpCore.selectTemplate(templates, {
+    templateName: '',
+    category: 'Дистрибьютор',
+    product: 'Пищевая гибкая упаковка'
+  });
+  assert.strictEqual(byCategory.reason, 'category');
+  assert.strictEqual(byCategory.template.name, 'Для дистрибьютора');
+
+  var byProduct = KpCore.selectTemplate(templates, {
+    category: '',
+    product: 'Пищевая гибкая упаковка'
+  });
+  assert.strictEqual(byProduct.reason, 'product');
+  assert.strictEqual(byProduct.template.name, 'Пищевая упаковка');
+
+  var byDefault = KpCore.selectTemplate(templates, { category: 'завод', product: 'этикетка' });
+  assert.strictEqual(byDefault.reason, 'default');
+  assert.strictEqual(byDefault.template.name, 'Базовый');
+
+  var disabled = templates.map(function (item) {
+    return item.name === 'Для розницы' ? Object.assign({}, item, { enabled: false }) : item;
+  });
+  var blocked = KpCore.selectTemplate(disabled, { templateName: 'Для розницы' });
+  assert.strictEqual(blocked.ok, false);
+  var missing = KpCore.selectTemplate(templates, { templateName: 'Нет такого' });
+  assert.ok(missing.message.indexOf('не найден') !== -1);
+
+  var short = [{ name: 'Опт', when: 'категория клиента', value: 'опт', enabled: true }];
+  assert.strictEqual(KpCore.selectTemplate(short, { category: 'оптовый' }).reason, 'none');
+  assert.strictEqual(KpCore.selectTemplate(short, { category: 'опт' }).template.name, 'Опт');
+  assert.strictEqual(KpCore.selectionReasonLabel('product'), 'по виду продукции');
+});
+
+test('промпт получает категорию и правила выбранного шаблона', function () {
+  var blocks = {
+    greeting: 'обращение',
+    essence: 'суть',
+    benefits: 'выгоды',
+    cta: 'призыв',
+    extra: 'коротко'
+  };
+  var plain = KpCore.buildUserPrompt(data, blocks, our);
+  assert.ok(plain.indexOf('не указана') !== -1);
+  var withTemplate = KpCore.buildUserPrompt(
+    Object.assign({}, data, { category: 'розница' }),
+    blocks,
+    our,
+    { name: 'Для розницы', prompt: 'Пиши про полку.' }
+  );
+  assert.ok(withTemplate.indexOf('розница') !== -1);
+  assert.ok(withTemplate.indexOf('Пиши про полку.') !== -1);
+  assert.ok(withTemplate.indexOf('Требования шаблона «Для розницы»') !== -1);
+});
+
 test('ключи настроек не повторяются', function () {
   var rows = KpCore.getDefaultSettings();
   var seen = {};

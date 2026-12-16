@@ -7,25 +7,30 @@ var KpSheet = (function () {
   var DATA_SHEET = 'Запросы';
   var SETTINGS_SHEET = 'Настройки';
   var PROMPT_SHEET = 'Промпт';
+  var TEMPLATES_SHEET = 'Шаблоны';
+  var HISTORY_SHEET = 'История';
   var API_KEY_PROP = 'OPENAI_API_KEY';
   var SAMPLE_FLAG = 'SAMPLE_ADDED';
   var INPUT_LIMIT = 8000;
   var BATCH_LIMIT = 20;
   var OPENAI_URL = 'https://api.openai.com/v1/chat/completions';
 
-  var COL = {
-    COMPANY: 1,
-    DATE: 2,
-    NEEDS: 3,
-    PRODUCT: 4,
-    CHECK: 5,
-    TEXT: 6,
-    LINK: 7,
-    STATUS: 8,
-    GENERATED_AT: 9
-  };
-
   var HEADERS = [
+    'Название компании',
+    'Дата',
+    'Категория клиента',
+    'Потребности клиента',
+    'Вид продукции',
+    'Шаблон',
+    'К генерации',
+    'Текст КП',
+    'Ссылка на документ',
+    'Статус',
+    'Когда сгенерировано',
+    'Применён шаблон'
+  ];
+
+  var LEGACY_HEADERS = [
     'Название компании',
     'Дата',
     'Потребности клиента',
@@ -35,6 +40,30 @@ var KpSheet = (function () {
     'Ссылка на документ',
     'Статус',
     'Когда сгенерировано'
+  ];
+
+  var TEMPLATE_HEADERS = [
+    'Название',
+    'Применять когда',
+    'Значение',
+    'ID документа',
+    'Уточнение для модели',
+    'Включён'
+  ];
+
+  var HISTORY_HEADERS = [
+    'Когда',
+    'Строка',
+    'Версия',
+    'Компания',
+    'Категория клиента',
+    'Вид продукции',
+    'Шаблон',
+    'Как выбран',
+    'Потребности',
+    'Текст КП',
+    'Ссылка на документ',
+    'Статус'
   ];
 
   function withUserMessage(fn) {
@@ -179,20 +208,141 @@ var KpSheet = (function () {
     return Utilities.formatDate(new Date(), timeZone, 'dd.MM.yyyy');
   }
 
+  function headerMap(sheet) {
+    var lastCol = Math.max(sheet.getLastColumn(), 1);
+    var headers = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+    var map = {};
+    for (var i = 0; i < headers.length; i++) {
+      var name = String(headers[i] || '').trim();
+      if (name && !map[name]) map[name] = i + 1;
+    }
+    return map;
+  }
+
+  function columnOf(sheet, name) {
+    return headerMap(sheet)[name] || 0;
+  }
+
   function readRow(sheet, row) {
-    var values = sheet.getRange(row, 1, 1, HEADERS.length).getValues()[0];
+    var cols = headerMap(sheet);
+    var width = Math.max(sheet.getLastColumn(), 1);
+    var values = sheet.getRange(row, 1, 1, width).getValues()[0];
+    function raw(name) {
+      var col = cols[name] || 0;
+      return col ? values[col - 1] : '';
+    }
+    function text(name) {
+      return String(raw(name) || '').trim();
+    }
     return {
-      company: String(values[COL.COMPANY - 1] || '').trim(),
-      dateValue: values[COL.DATE - 1],
-      needs: String(values[COL.NEEDS - 1] || '').trim(),
-      product: String(values[COL.PRODUCT - 1] || '').trim(),
-      text: String(values[COL.TEXT - 1] || '').trim()
+      cols: cols,
+      company: text('Название компании'),
+      dateValue: raw('Дата'),
+      category: text('Категория клиента'),
+      needs: text('Потребности клиента'),
+      product: text('Вид продукции'),
+      templateName: text('Шаблон'),
+      text: text('Текст КП')
     };
   }
 
+  function writeByHeader(sheet, cols, row, name, value) {
+    var col = cols[name] || 0;
+    if (!col) return;
+    if (value === '' || value === null || typeof value === 'undefined') {
+      sheet.getRange(row, col).clearContent();
+      return;
+    }
+    sheet.getRange(row, col).setValue(value);
+  }
+
   function setStatus(sheet, row, message) {
-    sheet.getRange(row, COL.STATUS).setValue(message);
+    var col = columnOf(sheet, 'Статус');
+    if (!col) return;
+    sheet.getRange(row, col).setValue(message);
     SpreadsheetApp.flush();
+  }
+
+  function readTemplates() {
+    var sheet = spreadsheet().getSheetByName(TEMPLATES_SHEET);
+    if (!sheet || sheet.getLastRow() < 2) return [];
+    var values = sheet.getRange(2, 1, sheet.getLastRow() - 1, TEMPLATE_HEADERS.length).getValues();
+    var templates = [];
+    for (var i = 0; i < values.length; i++) {
+      var name = String(values[i][0] || '').trim();
+      if (!name) continue;
+      var docRaw = String(values[i][3] || '').trim();
+      templates.push({
+        name: name,
+        when: String(values[i][1] || '').trim(),
+        value: String(values[i][2] || '').trim(),
+        docRaw: docRaw,
+        docId: KpCore.extractDriveId(docRaw),
+        prompt: String(values[i][4] || '').trim(),
+        enabled: values[i][5] === true || String(values[i][5]).toUpperCase() === 'TRUE'
+      });
+    }
+    return templates;
+  }
+
+  function chooseTemplate(source) {
+    var selection = KpCore.selectTemplate(readTemplates(), {
+      templateName: source.templateName,
+      category: source.category,
+      product: source.product
+    });
+    if (!selection.ok) return selection;
+    if (selection.template && selection.template.docRaw && !selection.template.docId) {
+      return {
+        ok: false,
+        message: 'У шаблона «' + selection.template.name + '» не читается ID документа. Вставьте ссылку на Google Документ или очистите ячейку.'
+      };
+    }
+    return selection;
+  }
+
+  function appliedTemplateLabel(selection) {
+    if (!selection || !selection.template) return KpCore.selectionReasonLabel('none');
+    return selection.template.name + ' (' + KpCore.selectionReasonLabel(selection.reason) + ')';
+  }
+
+  function appendHistory(entry) {
+    try {
+      var sheet = ensureHistorySheet(false);
+      var version = nextHistoryVersion(sheet, entry.sourceRow);
+      var needs = KpCore.clipText(entry.needs, 8000).text;
+      var text = KpCore.clipText(entry.fullText, 45000).text;
+      sheet.appendRow([
+        new Date(),
+        entry.sourceRow,
+        version,
+        entry.company,
+        entry.category,
+        entry.product,
+        entry.templateName,
+        entry.reasonLabel,
+        needs,
+        text,
+        entry.link,
+        entry.status
+      ]);
+      sheet.getRange(sheet.getLastRow(), 1).setNumberFormat('dd.MM.yyyy HH:mm');
+      return '';
+    } catch (error) {
+      return errorText(error);
+    }
+  }
+
+  function nextHistoryVersion(sheet, sourceRow) {
+    var last = sheet.getLastRow();
+    if (last < 2) return 1;
+    var sourceCol = columnOf(sheet, 'Строка') || 2;
+    var values = sheet.getRange(2, sourceCol, last - 1, 1).getValues();
+    var count = 0;
+    for (var i = 0; i < values.length; i++) {
+      if (Number(values[i][0]) === Number(sourceRow)) count++;
+    }
+    return count + 1;
   }
 
   function postChat(apiKey, payload) {
@@ -269,62 +419,104 @@ var KpSheet = (function () {
       return { ok: false, message: configMessage };
     }
 
+    var selection = chooseTemplate(source);
+    if (!selection.ok) {
+      setStatus(sheet, row, 'Ошибка: ' + selection.message);
+      return { ok: false, message: selection.message };
+    }
+
+    var picked = selection.template;
+    var templateLabel = appliedTemplateLabel(selection);
+    var docSettings = {
+      templateId: picked && picked.docId ? picked.docId : settings.templateId,
+      folderId: settings.folderId,
+      our: settings.our
+    };
     var needs = KpCore.clipText(source.needs, INPUT_LIMIT);
     var data = {
       company: source.company,
       dateText: formatDate(source.dateValue),
+      category: source.category,
       needs: needs.text,
-      product: source.product
+      product: source.product,
+      appliedTemplate: picked ? picked.name : ''
     };
+    var fullText = '';
+    var link = '';
+
+    function finishGeneration(ok, statusText) {
+      if (fullText) {
+        var historyError = appendHistory({
+          sourceRow: row,
+          company: data.company,
+          category: data.category,
+          product: data.product,
+          needs: source.needs,
+          fullText: fullText,
+          link: link,
+          templateName: picked ? picked.name : '',
+          reasonLabel: KpCore.selectionReasonLabel(selection.reason),
+          status: statusText
+        });
+        if (historyError) {
+          statusText += ' История не записана: ' + historyError;
+          ok = false;
+        }
+      }
+      writeByHeader(sheet, source.cols, row, 'Применён шаблон', templateLabel);
+      var generatedCol = source.cols['Когда сгенерировано'] || 0;
+      if (generatedCol) {
+        sheet.getRange(row, generatedCol).setValue(new Date()).setNumberFormat('dd.MM.yyyy HH:mm');
+      }
+      setStatus(sheet, row, statusText);
+      return { ok: ok, message: statusText };
+    }
 
     setStatus(sheet, row, 'Генерация…');
     try {
       var system = KpCore.buildSystemPrompt(blocks.role);
-      var user = KpCore.buildUserPrompt(data, blocks, settings.our);
+      var user = KpCore.buildUserPrompt(data, blocks, settings.our, picked);
       var payload = KpCore.buildChatPayload(settings.model, settings.temperature, settings.maxTokens, system, user);
       var raw = requestModelText(apiKey, payload);
       var parts = KpCore.parseModelJson(raw);
-      var fullText = KpCore.composeProposal(data, parts, settings.our);
+      fullText = KpCore.composeProposal(data, parts, settings.our);
       var docWarning = '';
 
       if (settings.outputMode === 'cell' || settings.outputMode === 'both') {
-        sheet.getRange(row, COL.TEXT).setValue(fullText);
+        writeByHeader(sheet, source.cols, row, 'Текст КП', fullText);
       }
       if (settings.outputMode === 'cell') {
-        sheet.getRange(row, COL.LINK).clearContent();
+        writeByHeader(sheet, source.cols, row, 'Ссылка на документ', '');
       }
       if (settings.outputMode === 'doc' || settings.outputMode === 'both') {
         try {
-          var url = createProposalDoc(settings, data, parts, fullText);
-          sheet.getRange(row, COL.LINK).setValue(url);
+          link = createProposalDoc(docSettings, data, parts, fullText);
+          writeByHeader(sheet, source.cols, row, 'Ссылка на документ', link);
         } catch (docError) {
-          sheet.getRange(row, COL.LINK).clearContent();
-          if (settings.outputMode === 'doc') {
-            throw docError;
-          }
+          link = '';
+          writeByHeader(sheet, source.cols, row, 'Ссылка на документ', '');
+          if (settings.outputMode === 'doc') throw docError;
           docWarning = 'текст записан в ячейку, но документ не создан: ' + errorText(docError);
         }
       }
 
+      var note = ' Шаблон: ' + templateLabel + '.';
       if (docWarning) {
-        var partial = 'Ошибка: ' + docWarning;
+        var partial = 'Ошибка: ' + docWarning + note;
         if (needs.clipped) partial += ' Потребности длиннее ' + INPUT_LIMIT + ' символов и были сокращены для запроса.';
-        setStatus(sheet, row, partial);
-        sheet.getRange(row, COL.GENERATED_AT).setValue(new Date()).setNumberFormat('dd.MM.yyyy HH:mm');
-        SpreadsheetApp.flush();
-        return { ok: false, message: partial };
+        return finishGeneration(false, partial);
       }
 
-      var status = 'Готово';
-      if (needs.clipped) status += '. Потребности длиннее ' + INPUT_LIMIT + ' символов и были сокращены для запроса';
-      setStatus(sheet, row, status);
-      sheet.getRange(row, COL.GENERATED_AT).setValue(new Date()).setNumberFormat('dd.MM.yyyy HH:mm');
-      SpreadsheetApp.flush();
-      return { ok: true, message: status };
+      var status = 'Готово.' + note;
+      if (needs.clipped) status += ' Потребности длиннее ' + INPUT_LIMIT + ' символов и были сокращены для запроса.';
+      return finishGeneration(true, status);
     } catch (error) {
       var message = errorText(error);
-      setStatus(sheet, row, 'Ошибка: ' + message);
-      return { ok: false, message: message };
+      if (!fullText) {
+        setStatus(sheet, row, 'Ошибка: ' + message);
+        return { ok: false, message: message };
+      }
+      return finishGeneration(false, 'Ошибка: ' + message);
     }
   }
 
@@ -492,12 +684,13 @@ var KpSheet = (function () {
       }
       var row = sheet.getActiveRange() ? sheet.getActiveRange().getRow() : 1;
       if (row < 2) return 'Выделите строку с данными, а не заголовок.';
-      var existing = String(sheet.getRange(row, COL.TEXT).getValue() || '').trim();
+      var textCol = columnOf(sheet, 'Текст КП');
+      var existing = textCol ? String(sheet.getRange(row, textCol).getValue() || '').trim() : '';
       if (existing) {
         var ui = SpreadsheetApp.getUi();
         var answer = ui.alert(
           'В этой строке уже есть текст КП',
-          'Перезаписать его новым вариантом? Документ при этом создаётся заново, старый файл не удаляется.',
+          'Перезаписать его новым вариантом? Прежний текст останется на листе «История». Новый документ создаётся отдельно, старый файл не удаляется.',
           ui.ButtonSet.YES_NO
         );
         if (answer !== ui.Button.YES) return 'Генерация отменена. Прежний текст на месте.';
@@ -509,22 +702,34 @@ var KpSheet = (function () {
 
   function collectTargets(mode) {
     var sheet = dataSheet();
+    var cols = headerMap(sheet);
     var last = sheet.getLastRow();
     var targets = [];
-    if (last < 2) return { sheet: sheet, rows: targets, truncated: false };
-    var values = sheet.getRange(2, 1, last - 1, HEADERS.length).getValues();
+    if (last < 2) return { sheet: sheet, rows: targets, truncated: false, checkCol: cols['К генерации'] || 0 };
+    var width = Math.max(sheet.getLastColumn(), 1);
+    var values = sheet.getRange(2, 1, last - 1, width).getValues();
+    function at(rowValues, name) {
+      var col = cols[name] || 0;
+      return col ? rowValues[col - 1] : '';
+    }
     for (var i = 0; i < values.length; i++) {
       var row = i + 2;
-      var checked = values[i][COL.CHECK - 1] === true || values[i][COL.CHECK - 1] === 'TRUE';
-      var hasInput = String(values[i][COL.COMPANY - 1] || '').trim()
-        || String(values[i][COL.NEEDS - 1] || '').trim()
-        || String(values[i][COL.PRODUCT - 1] || '').trim();
-      var hasText = String(values[i][COL.TEXT - 1] || '').trim();
+      var checked = at(values[i], 'К генерации') === true || at(values[i], 'К генерации') === 'TRUE';
+      var hasInput = String(at(values[i], 'Название компании') || '').trim()
+        || String(at(values[i], 'Потребности клиента') || '').trim()
+        || String(at(values[i], 'Вид продукции') || '').trim();
+      var hasText = String(at(values[i], 'Текст КП') || '').trim();
       if (mode === 'checked' && checked) targets.push(row);
       if (mode === 'empty' && hasInput && !hasText) targets.push(row);
     }
     var truncated = targets.length > BATCH_LIMIT;
-    return { sheet: sheet, rows: targets.slice(0, BATCH_LIMIT), truncated: truncated, total: targets.length };
+    return {
+      sheet: sheet,
+      rows: targets.slice(0, BATCH_LIMIT),
+      truncated: truncated,
+      total: targets.length,
+      checkCol: cols['К генерации'] || 0
+    };
   }
 
   function runBatch(mode) {
@@ -538,7 +743,7 @@ var KpSheet = (function () {
       for (var i = 0; i < found.rows.length; i++) {
         var row = found.rows[i];
         var result = generateRow(found.sheet, row);
-        if (mode === 'checked') found.sheet.getRange(row, COL.CHECK).setValue(false);
+        if (mode === 'checked' && found.checkCol) found.sheet.getRange(row, found.checkCol).setValue(false);
         if (!result.ok) failed++;
       }
       var summary = 'Обработано строк: ' + found.rows.length + '. Ошибок: ' + failed + '. Подробности в столбце «Статус».';
@@ -554,11 +759,13 @@ var KpSheet = (function () {
     var range = e.range;
     var sheet = range.getSheet();
     if (sheet.getName() !== DATA_SHEET) return;
-    if (range.getColumn() > COL.CHECK || range.getLastColumn() < COL.CHECK) return;
+    var checkCol = columnOf(sheet, 'К генерации');
+    if (!checkCol) return;
+    if (range.getColumn() > checkCol || range.getLastColumn() < checkCol) return;
 
     var lock = LockService.getScriptLock();
     if (!lock.tryLock(5000)) {
-      sheet.getRange(range.getRow(), COL.STATUS).setValue('Подождите: уже идёт другая генерация. Поставьте галочку ещё раз.');
+      setStatus(sheet, range.getRow(), 'Подождите: уже идёт другая генерация. Поставьте галочку ещё раз.');
       return;
     }
     try {
@@ -568,7 +775,7 @@ var KpSheet = (function () {
       for (var offset = 0; offset < height; offset++) {
         var row = startRow + offset;
         if (row < 2) continue;
-        var checkCell = sheet.getRange(row, COL.CHECK);
+        var checkCell = sheet.getRange(row, checkCol);
         var value = checkCell.getValue();
         if (value !== true && value !== 'TRUE') continue;
         if (processed >= BATCH_LIMIT) {
@@ -620,31 +827,123 @@ var KpSheet = (function () {
     }
   }
 
+  function colIndex(name) {
+    return HEADERS.indexOf(name) + 1;
+  }
+
+  function migrateLegacyHeaders(data) {
+    var width = Math.max(data.getLastColumn(), 1);
+    var current = data.getRange(1, 1, 1, width).getValues()[0].map(function (value) {
+      return String(value || '').trim();
+    });
+    while (current.length && current[current.length - 1] === '') current.pop();
+    if (current.length !== LEGACY_HEADERS.length) return;
+    for (var i = 0; i < LEGACY_HEADERS.length; i++) {
+      if (current[i] !== LEGACY_HEADERS[i]) return;
+    }
+    data.insertColumnBefore(3);
+    data.insertColumnBefore(6);
+  }
+
+  function ensureHistorySheet(style) {
+    var sheet = ensureSheet(spreadsheet(), HISTORY_SHEET);
+    if (sheet.getMaxColumns() < HISTORY_HEADERS.length) {
+      sheet.insertColumnsAfter(sheet.getMaxColumns(), HISTORY_HEADERS.length - sheet.getMaxColumns());
+    }
+    var title = String(sheet.getRange(1, 1).getValue() || '').trim();
+    if (title !== HISTORY_HEADERS[0]) {
+      sheet.getRange(1, 1, 1, HISTORY_HEADERS.length).setValues([HISTORY_HEADERS]);
+    }
+    if (style || title !== HISTORY_HEADERS[0]) {
+      styleHeader(sheet, HISTORY_HEADERS.length);
+      sheet.setColumnWidth(1, 150);
+      sheet.setColumnWidth(2, 80);
+      sheet.setColumnWidth(3, 80);
+      sheet.setColumnWidth(4, 220);
+      sheet.setColumnWidth(5, 180);
+      sheet.setColumnWidth(6, 180);
+      sheet.setColumnWidth(7, 180);
+      sheet.setColumnWidth(8, 180);
+      sheet.setColumnWidth(9, 320);
+      sheet.setColumnWidth(10, 460);
+      sheet.setColumnWidth(11, 240);
+      sheet.setColumnWidth(12, 280);
+      sheet.getRange(1, 9, sheet.getMaxRows(), 2).setWrap(true);
+      sheet.getRange(1, 12, sheet.getMaxRows(), 1).setWrap(true);
+      sheet.getRange(1, 1).setNote('Каждая успешная генерация добавляет строку. Повторная генерация не стирает предыдущие версии.');
+      if (!sheet.getFilter()) sheet.getDataRange().createFilter();
+    }
+    return sheet;
+  }
+
+  function setupTemplateSheet(ss) {
+    var sheet = ensureSheet(ss, TEMPLATES_SHEET);
+    if (sheet.getMaxColumns() < TEMPLATE_HEADERS.length) {
+      sheet.insertColumnsAfter(sheet.getMaxColumns(), TEMPLATE_HEADERS.length - sheet.getMaxColumns());
+    }
+    sheet.getRange(1, 1, 1, TEMPLATE_HEADERS.length).setValues([TEMPLATE_HEADERS]);
+    styleHeader(sheet, TEMPLATE_HEADERS.length);
+    sheet.setColumnWidth(1, 220);
+    sheet.setColumnWidth(2, 180);
+    sheet.setColumnWidth(3, 240);
+    sheet.setColumnWidth(4, 280);
+    sheet.setColumnWidth(5, 460);
+    sheet.setColumnWidth(6, 110);
+    sheet.getRange(1, 3, sheet.getMaxRows(), 3).setWrap(true);
+    sheet.getRange('D:D').setNumberFormat('@');
+    sheet.getRange(1, 1).setNote('Название, которое можно выбрать в столбце «Шаблон» на листе «Запросы».');
+    sheet.getRange(1, 2).setNote('категория клиента, вид продукции или по умолчанию. Если подходят и категория, и продукция, берётся категория.');
+    sheet.getRange(1, 3).setNote('С чем сравнивать поле строки. Несколько значений через запятую. Фраза подходит, если каждое её слово длиннее 3 букв есть в поле. Короткое значение должно совпасть целиком.');
+    sheet.getRange(1, 4).setNote('Необязательно. Свой бланк Google Docs. Если пусто, используется общий бланк с листа «Настройки».');
+    sheet.getRange(1, 5).setNote('Дополнительные правила для модели именно этого шаблона.');
+    sheet.getRange(1, 6).setNote('Снимите галочку, чтобы шаблон не выбирался автоматически и вручную.');
+    if (sheet.getLastRow() < 2) {
+      KpCore.getDefaultTemplates().forEach(function (item) {
+        sheet.appendRow([item.name, item.when, item.value, item.docId, item.prompt, true]);
+      });
+    }
+    var rows = Math.min(200, Math.max(sheet.getMaxRows() - 1, 1));
+    var whenRule = SpreadsheetApp.newDataValidation()
+      .requireValueInList(['категория клиента', 'вид продукции', 'по умолчанию'], true)
+      .setAllowInvalid(false)
+      .build();
+    sheet.getRange(2, 2, rows, 1).setDataValidation(whenRule);
+    sheet.getRange(2, 6, rows, 1).insertCheckboxes();
+    return sheet;
+  }
+
   function setup() {
     var ss = spreadsheet();
     var data = ensureSheet(ss, DATA_SHEET);
+    migrateLegacyHeaders(data);
     if (data.getMaxColumns() < HEADERS.length) {
       data.insertColumnsAfter(data.getMaxColumns(), HEADERS.length - data.getMaxColumns());
     }
     data.getRange(1, 1, 1, HEADERS.length).setValues([HEADERS]);
     styleHeader(data, HEADERS.length);
-    data.setColumnWidth(COL.COMPANY, 220);
-    data.setColumnWidth(COL.DATE, 120);
-    data.setColumnWidth(COL.NEEDS, 340);
-    data.setColumnWidth(COL.PRODUCT, 200);
-    data.setColumnWidth(COL.CHECK, 130);
-    data.setColumnWidth(COL.TEXT, 460);
-    data.setColumnWidth(COL.LINK, 240);
-    data.setColumnWidth(COL.STATUS, 280);
-    data.setColumnWidth(COL.GENERATED_AT, 170);
-    data.getRange('B:B').setNumberFormat('dd.MM.yyyy');
-    data.getRange('C:C').setWrap(true);
-    data.getRange('F:F').setWrap(true);
-    data.getRange('H:H').setWrap(true);
-    data.getRange(1, COL.CHECK).setNote('Поставьте галочку и выберите «КП → Сгенерировать отмеченные». Если включена автогенерация, текст создаётся сразу по галочке и перезаписывает ячейку.');
-    data.getRange(1, COL.TEXT).setNote('Текст можно править вручную. Повторная генерация для выделенной строки спросит подтверждение и заменит текст.');
+    data.setColumnWidth(colIndex('Название компании'), 220);
+    data.setColumnWidth(colIndex('Дата'), 120);
+    data.setColumnWidth(colIndex('Категория клиента'), 180);
+    data.setColumnWidth(colIndex('Потребности клиента'), 340);
+    data.setColumnWidth(colIndex('Вид продукции'), 200);
+    data.setColumnWidth(colIndex('Шаблон'), 180);
+    data.setColumnWidth(colIndex('К генерации'), 130);
+    data.setColumnWidth(colIndex('Текст КП'), 460);
+    data.setColumnWidth(colIndex('Ссылка на документ'), 240);
+    data.setColumnWidth(colIndex('Статус'), 280);
+    data.setColumnWidth(colIndex('Когда сгенерировано'), 170);
+    data.setColumnWidth(colIndex('Применён шаблон'), 220);
+    data.getRange(1, colIndex('Дата'), data.getMaxRows(), 1).setNumberFormat('dd.MM.yyyy');
+    data.getRange(1, colIndex('Потребности клиента'), data.getMaxRows(), 1).setWrap(true);
+    data.getRange(1, colIndex('Текст КП'), data.getMaxRows(), 1).setWrap(true);
+    data.getRange(1, colIndex('Статус'), data.getMaxRows(), 1).setWrap(true);
+    data.getRange(1, colIndex('Категория клиента')).setNote('Необязательно. Если столбец «Шаблон» пуст, по категории подбирается строка на листе «Шаблоны». Например: дистрибьютор, розница.');
+    data.getRange(1, colIndex('Шаблон')).setNote('Необязательно. Пусто — шаблон выбирается сам: сначала категория клиента, затем вид продукции, затем шаблон «по умолчанию».');
+    data.getRange(1, colIndex('К генерации')).setNote('Поставьте галочку и выберите «КП → Сгенерировать отмеченные». Если включена автогенерация, текст создаётся сразу по галочке и перезаписывает ячейку. Прошлый вариант остаётся на листе «История».');
+    data.getRange(1, colIndex('Текст КП')).setNote('Текст можно править вручную. Повторная генерация спросит подтверждение и заменит текст. Предыдущая версия сохранится на листе «История».');
+    data.getRange(1, colIndex('Применён шаблон')).setNote('Заполняется скриптом: какой шаблон сработал и почему. Вручную этот столбец не заполняют.');
     var checkboxRows = Math.min(499, Math.max(data.getMaxRows() - 1, 1));
-    data.getRange(2, COL.CHECK, checkboxRows, 1).insertCheckboxes();
+    data.getRange(2, colIndex('К генерации'), checkboxRows, 1).insertCheckboxes();
     applyStatusColors(data);
 
     var props = PropertiesService.getScriptProperties();
@@ -652,12 +951,15 @@ var KpSheet = (function () {
       data.appendRow([
         'ООО «Северная закуска»',
         new Date(),
+        'дистрибьютор',
         'Нужна поставка пищевой гибкой упаковки для линейки снеков. Тираж от 10 000 упаковок, важны срок изготовления и допуск к контакту с пищевой продукцией. Сейчас упаковку возят от другого поставщика, сроки срываются.',
         'Пищевая гибкая упаковка',
+        '',
         false,
         '',
         '',
         'Пример — можно сгенерировать или удалить',
+        '',
         ''
       ]);
       data.getRange(2, 1, 1, HEADERS.length).setBackground('#fff8e7');
@@ -696,12 +998,35 @@ var KpSheet = (function () {
       return { key: row[0], value: row[1], hint: row[2] };
     }), false);
 
+    var templates = setupTemplateSheet(ss);
+    applyTemplateDropdown(data);
+    var history = ensureHistorySheet(true);
+
     removeEmptyDefaultSheet(ss);
     moveSheet(ss, data, 1);
     moveSheet(ss, settings, 2);
     moveSheet(ss, prompt, 3);
+    moveSheet(ss, templates, 4);
+    moveSheet(ss, history, 5);
     data.activate();
-    return 'Листы «Запросы», «Настройки» и «Промпт» готовы. Введённые ранее значения не перезаписаны. Дальше укажите API-ключ и заполните лист «Настройки».';
+    return 'Листы готовы. На «Шаблоны» можно задать бланки по категории клиента и виду продукции. Каждая генерация пишется на лист «История». Уже введённые значения не перезаписаны.';
+  }
+
+  function applyTemplateDropdown(data) {
+    var templateSheet = spreadsheet().getSheetByName(TEMPLATES_SHEET);
+    var rows = Math.min(499, Math.max(data.getMaxRows() - 1, 1));
+    var range = data.getRange(2, colIndex('Шаблон'), rows, 1);
+    if (!templateSheet || templateSheet.getLastRow() < 2) {
+      range.clearDataValidations();
+      return;
+    }
+    var endRow = Math.min(templateSheet.getMaxRows(), Math.max(templateSheet.getLastRow() + 15, 2));
+    var listRange = templateSheet.getRange(2, 1, endRow - 1, 1);
+    var rule = SpreadsheetApp.newDataValidation()
+      .requireValueInRange(listRange, true)
+      .setAllowInvalid(true)
+      .build();
+    range.setDataValidation(rule);
   }
 
   function findSettingCell(sheet, key) {
@@ -728,15 +1053,23 @@ var KpSheet = (function () {
   }
 
   function applyStatusColors(sheet) {
-    if (sheet.getConditionalFormatRules().length) return;
-    var range = sheet.getRange('H2:H');
-    sheet.setConditionalFormatRules([
+    var statusCol = colIndex('Статус');
+    var rules = sheet.getConditionalFormatRules();
+    for (var i = 0; i < rules.length; i++) {
+      var ranges = rules[i].getRanges();
+      for (var r = 0; r < ranges.length; r++) {
+        if (ranges[r].getColumn() <= statusCol && ranges[r].getLastColumn() >= statusCol) return;
+      }
+    }
+    var range = sheet.getRange(2, statusCol, Math.max(sheet.getMaxRows() - 1, 1), 1);
+    rules.push(
       SpreadsheetApp.newConditionalFormatRule().whenTextEqualTo('Готово').setBackground('#d9ead3').setRanges([range]).build(),
       SpreadsheetApp.newConditionalFormatRule().whenTextStartsWith('Готово').setBackground('#d9ead3').setRanges([range]).build(),
       SpreadsheetApp.newConditionalFormatRule().whenTextStartsWith('Ошибка').setBackground('#f4cccc').setRanges([range]).build(),
       SpreadsheetApp.newConditionalFormatRule().whenTextEqualTo('Генерация…').setBackground('#fff2cc').setRanges([range]).build(),
       SpreadsheetApp.newConditionalFormatRule().whenTextStartsWith('Заполните').setBackground('#fce5cd').setRanges([range]).build()
-    ]);
+    );
+    sheet.setConditionalFormatRules(rules);
   }
 
   function resetPrompt() {
